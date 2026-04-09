@@ -1,0 +1,109 @@
+menu "PCM1864 Audio Capture"
+
+  config PCM1864_I2C_PORT
+    int "PCM1864 I2C port"
+    range 0 1
+    default 0
+
+  config PCM1864_I2C_ADDR
+    hex "PCM1864 I2C address (7-bit)"
+    range 0x00 0x7F
+    default 0x4A
+
+  config PCM1864_I2C_SDA_GPIO
+    int "PCM1864 I2C SDA GPIO"
+    range 0 48
+    default 1
+
+  config PCM1864_I2C_SCL_GPIO
+    int "PCM1864 I2C SCL GPIO"
+    range 0 48
+    default 2
+
+  config PCM1864_I2C_SPEED_HZ
+    int "PCM1864 I2C bus speed (Hz)"
+    range 10000 1000000
+    default 100000
+
+  config PCM1864_PGA_GAIN
+    hex "PCM1864 PGA gain register value (CH1/CH2 L/R)"
+    range 0x00 0x7F
+    default 0x00
+
+  config AUDIO_CAPTURE_I2S_PORT
+    int "I2S peripheral for TDM capture"
+    range 0 1
+    default 0
+
+  config AUDIO_CAPTURE_I2S_BCK_GPIO
+    int "I2S BCK GPIO"
+    range 0 48
+    default 10
+
+  config AUDIO_CAPTURE_I2S_WS_GPIO
+    int "I2S WS/LRCK GPIO"
+    range 0 48
+    default 9
+
+  config AUDIO_CAPTURE_I2S_DIN_GPIO
+    int "I2S DIN GPIO"
+    range 0 48
+    default 11
+
+  config AUDIO_CAPTURE_I2S_MCLK_GPIO
+    int "I2S MCLK GPIO (-1 to disable)"
+    range -1 48
+    default -1
+
+  config AUDIO_CAPTURE_SAMPLE_RATE
+    int "Capture sample rate (Hz)"
+    range 8000 192000
+    default 48000
+
+  config AUDIO_USB_TEST_TONE_ENABLE
+    bool "Enable USB test tone source (bypass PCM/I2S capture)"
+    default y
+
+  config AUDIO_USB_TEST_TONE_HZ
+    int "USB test tone frequency (Hz)"
+    range 50 5000
+    default 1000
+    depends on AUDIO_USB_TEST_TONE_ENABLE
+
+  config AUDIO_USB_TEST_TONE_AMPLITUDE
+    int "USB test tone amplitude (int16 peak)"
+    range 256 30000
+    default 6000
+    depends on AUDIO_USB_TEST_TONE_ENABLE
+
+  config AUDIO_CAPTURE_CHANNELS
+    int "Capture channel count"
+    range 2 4
+    default 4
+
+  config AUDIO_CAPTURE_SLOT_WIDTH_BITS
+    int "Capture slot width (bits)"
+    range 16 32
+    default 32
+
+  config AUDIO_CAPTURE_VALID_BITS
+    int "Valid bits per sample"
+    range 16 32
+    default 24
+
+  config AUDIO_CAPTURE_RING_FRAMES
+    int "Ring buffer depth (frames)"
+    range 4 128
+    default 32
+
+  config AUDIO_CAPTURE_DMA_DESC_NUM
+    int "I2S RX DMA descriptor count"
+    range 2 64
+    default 8
+
+  config AUDIO_CAPTURE_DMA_FRAME_NUM
+    int "I2S RX DMA frame count per descriptor"
+    range 16 1024
+    default 240
+
+endmenu

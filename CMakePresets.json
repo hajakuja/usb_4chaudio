@@ -1,0 +1,13 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "esp32s3-devkitc",
+      "generator": "Ninja",
+      "binaryDir": "build",
+      "cacheVariables": {
+        "BOARD": "espressif_s3_devkitc"
+      }
+    }
+  ]
+}
