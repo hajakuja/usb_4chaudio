@@ -13,12 +13,12 @@ menu "PCM1864 Audio Capture"
   config PCM1864_I2C_SDA_GPIO
     int "PCM1864 I2C SDA GPIO"
     range 0 48
-    default 1
+    default 8
 
   config PCM1864_I2C_SCL_GPIO
     int "PCM1864 I2C SCL GPIO"
     range 0 48
-    default 2
+    default 9
 
   config PCM1864_I2C_SPEED_HZ
     int "PCM1864 I2C bus speed (Hz)"
@@ -28,7 +28,7 @@ menu "PCM1864 Audio Capture"
   config PCM1864_PGA_GAIN
     hex "PCM1864 PGA gain register value (CH1/CH2 L/R)"
     range 0x00 0x7F
-    default 0x00
+    default 0x10
 
   config AUDIO_CAPTURE_I2S_PORT
     int "I2S peripheral for TDM capture"
@@ -38,17 +38,17 @@ menu "PCM1864 Audio Capture"
   config AUDIO_CAPTURE_I2S_BCK_GPIO
     int "I2S BCK GPIO"
     range 0 48
-    default 10
+    default 5
 
   config AUDIO_CAPTURE_I2S_WS_GPIO
     int "I2S WS/LRCK GPIO"
     range 0 48
-    default 9
+    default 6
 
   config AUDIO_CAPTURE_I2S_DIN_GPIO
     int "I2S DIN GPIO"
     range 0 48
-    default 11
+    default 7
 
   config AUDIO_CAPTURE_I2S_MCLK_GPIO
     int "I2S MCLK GPIO (-1 to disable)"
@@ -62,7 +62,7 @@ menu "PCM1864 Audio Capture"
 
   config AUDIO_USB_TEST_TONE_ENABLE
     bool "Enable USB test tone source (bypass PCM/I2S capture)"
-    default y
+    default n
 
   config AUDIO_USB_TEST_TONE_HZ
     int "USB test tone frequency (Hz)"
@@ -80,6 +80,29 @@ menu "PCM1864 Audio Capture"
     int "Capture channel count"
     range 2 4
     default 4
+
+  config AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+    bool "Enable pseudo 4-channel multiplex capture"
+    default n
+    depends on !AUDIO_USB_TEST_TONE_ENABLE
+    help
+      Alternate the PCM1864 stereo serial output between VIN1/VIN2 and VIN3/VIN4,
+      then publish the latest captured stereo frame from each pair as USB channels
+      0/1 and 2/3 respectively. This is useful for testing, but it is not true
+      simultaneous 4-channel capture because the two channel pairs come from
+      different moments in time.
+
+  config AUDIO_CAPTURE_PSEUDO_4CH_HOLD_FRAMES
+    int "Pseudo 4-channel hold time per pair (USB frames)"
+    range 1 100
+    default 100
+    depends on AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+
+  config AUDIO_CAPTURE_PSEUDO_4CH_SETTLE_FRAMES
+    int "Pseudo 4-channel discarded frames after each pair switch"
+    range 0 8
+    default 5
+    depends on AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
 
   config AUDIO_CAPTURE_SLOT_WIDTH_BITS
     int "Capture slot width (bits)"

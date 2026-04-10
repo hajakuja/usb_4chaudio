@@ -89,15 +89,20 @@
 #define PCM1864_PGA_GAIN_DEFAULT          ((uint8_t) CONFIG_PCM1864_PGA_GAIN)
 
 // Register 0x0B fields:
-//   FMT=0 (I2S), TX_WLEN=00 (32-bit slots), RX_WLEN=00.
+//   bit4 TDM_LRCK_MODE=0 (50% duty cycle LRCK/frame-sync)
+//   bit3:2 TX_WLEN=00 (32-bit slots)
+//   bit1:0 FMT=00 (I2S) or 11 (TDM/DSP)
 #define PCM1864_REG_0B_I2S_24IN32         0x00
 // Register 0x0C:
-//   Keep default when not using TDM lane selection.
+//   TDM_OSEL=00 keeps stereo I2S, 01 emits ch1L/ch1R/ch2L/ch2R on DOUT1.
 #define PCM1864_REG_0C_STD_I2S            0x00
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static i2c_master_dev_handle_t s_i2c_dev = NULL;
 static bool s_owns_i2c_bus = false;
+
+static esp_err_t pcm1864_write_reg(uint8_t reg_addr, uint8_t value);
+esp_err_t pcm1864_select_stereo_pair(pcm1864_stereo_pair_t pair);
 
 static void pcm1864_log_i2c_scan(void) {
   char found_devices[256] = {0};
@@ -128,6 +133,49 @@ static void pcm1864_log_i2c_scan(void) {
 static esp_err_t pcm1864_select_page_zero(void) {
   uint8_t tx_buf[2] = {PCM1864_REG_PAGE_SELECT, 0x00};
   return i2c_master_transmit(s_i2c_dev, tx_buf, sizeof(tx_buf), PCM1864_I2C_TIMEOUT_MS);
+}
+
+static esp_err_t pcm1864_set_serial_stereo_inputs(uint8_t left_sel, uint8_t right_sel) {
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_L, left_sel), PCM1864_TAG, "ADC1L routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_R, right_sel), PCM1864_TAG, "ADC1R routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_L, left_sel ? PCM1864_PGA_GAIN_DEFAULT : 0x00), PCM1864_TAG, "PGA CH1L gain write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_R, right_sel ? PCM1864_PGA_GAIN_DEFAULT : 0x00), PCM1864_TAG, "PGA CH1R gain write failed");
+  return ESP_OK;
+}
+
+static esp_err_t pcm1864_apply_input_routing_and_gain(void) {
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_L, PCM1864_ADC1_INPUT_SEL_L_DEFAULT), PCM1864_TAG, "ADC1L routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_R, PCM1864_ADC1_INPUT_SEL_R_DEFAULT), PCM1864_TAG, "ADC1R routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC2_INPUT_SEL_L, PCM1864_ADC2_INPUT_SEL_L_DEFAULT), PCM1864_TAG, "ADC2L routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC2_INPUT_SEL_R, PCM1864_ADC2_INPUT_SEL_R_DEFAULT), PCM1864_TAG, "ADC2R routing write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_L, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH1L gain write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_R, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH1R gain write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH2_L, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH2L gain write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH2_R, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH2R gain write failed");
+  return ESP_OK;
+}
+
+static esp_err_t pcm1864_force_clock_slave_mode(void) {
+  uint8_t clk_mode = 0;
+
+  ESP_RETURN_ON_ERROR(pcm1864_read_reg(PCM1864_REG_CLK_MODE, &clk_mode), PCM1864_TAG, "register 0x20 read failed");
+  clk_mode &= (uint8_t) ~PCM1864_CLK_MODE_MST_MODE_BIT;
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_CLK_MODE, clk_mode), PCM1864_TAG, "register 0x20 write failed");
+  return ESP_OK;
+}
+
+static esp_err_t pcm1864_configure_processing_mode(bool two_channel_mode) {
+  uint8_t dsp_ctrl = 0;
+
+  ESP_RETURN_ON_ERROR(pcm1864_read_reg(PCM1864_REG_DSP_CTRL, &dsp_ctrl), PCM1864_TAG, "register 0x71 read failed");
+  if (two_channel_mode) {
+    dsp_ctrl |= PCM1864_DSP_CTRL_2CH_BIT;
+  } else {
+    dsp_ctrl &= (uint8_t) ~PCM1864_DSP_CTRL_2CH_BIT;
+  }
+  dsp_ctrl &= (uint8_t) ~PCM1864_DSP_CTRL_FILTER_BIT;
+  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_DSP_CTRL, dsp_ctrl), PCM1864_TAG, "register 0x71 write failed");
+  return ESP_OK;
 }
 
 static esp_err_t pcm1864_write_reg(uint8_t reg_addr, uint8_t value) {
@@ -225,39 +273,34 @@ esp_err_t pcm1864_deinit(void) {
 }
 
 esp_err_t pcm1864_configure_i2s_2ch_24in32_slave(void) {
-  uint8_t clk_mode = 0;
-  uint8_t dsp_ctrl = 0;
-
   ESP_RETURN_ON_FALSE(s_i2c_dev != NULL, ESP_ERR_INVALID_STATE, PCM1864_TAG, "device not initialized");
   ESP_RETURN_ON_ERROR(pcm1864_select_page_zero(), PCM1864_TAG, "failed to select page 0");
 
-  // Route VIN1..VIN4 to ADC inputs in natural order.
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_L, PCM1864_ADC1_INPUT_SEL_L_DEFAULT), PCM1864_TAG, "ADC1L routing write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC1_INPUT_SEL_R, PCM1864_ADC1_INPUT_SEL_R_DEFAULT), PCM1864_TAG, "ADC1R routing write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC2_INPUT_SEL_L, PCM1864_ADC2_INPUT_SEL_L_DEFAULT), PCM1864_TAG, "ADC2L routing write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_ADC2_INPUT_SEL_R, PCM1864_ADC2_INPUT_SEL_R_DEFAULT), PCM1864_TAG, "ADC2R routing write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_L, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH1L gain write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH1_R, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH1R gain write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH2_L, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH2L gain write failed");
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PGA_CH2_R, PCM1864_PGA_GAIN_DEFAULT), PCM1864_TAG, "PGA CH2R gain write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_apply_input_routing_and_gain(), PCM1864_TAG, "input routing/gain configuration failed");
+  ESP_RETURN_ON_ERROR(pcm1864_force_clock_slave_mode(), PCM1864_TAG, "clock slave-mode configuration failed");
+  ESP_RETURN_ON_ERROR(pcm1864_configure_processing_mode(true), PCM1864_TAG, "processing mode configuration failed");
 
   // Standard I2S format and output lane configuration.
   ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PCM_CFG, PCM1864_REG_0B_I2S_24IN32), PCM1864_TAG, "register 0x0B write failed");
   ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_TDM_TX_SEL, PCM1864_REG_0C_STD_I2S), PCM1864_TAG, "register 0x0C write failed");
+  ESP_RETURN_ON_ERROR(pcm1864_select_stereo_pair(PCM1864_STEREO_PAIR_VIN12), PCM1864_TAG, "stereo pair routing failed");
   ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_PWR_CTRL, PCM1864_PWR_CTRL_RUN), PCM1864_TAG, "register 0x70 write failed");
 
-  // Keep codec in clock-slave mode so ESP32-S3 drives BCK/LRCK.
-  ESP_RETURN_ON_ERROR(pcm1864_read_reg(PCM1864_REG_CLK_MODE, &clk_mode), PCM1864_TAG, "register 0x20 read failed");
-  clk_mode &= (uint8_t) ~PCM1864_CLK_MODE_MST_MODE_BIT;
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_CLK_MODE, clk_mode), PCM1864_TAG, "register 0x20 write failed");
-
-  // Force 2-channel serial output to match ESP-IDF standard I2S stereo capture.
-  ESP_RETURN_ON_ERROR(pcm1864_read_reg(PCM1864_REG_DSP_CTRL, &dsp_ctrl), PCM1864_TAG, "register 0x71 read failed");
-  dsp_ctrl |= PCM1864_DSP_CTRL_2CH_BIT;
-  dsp_ctrl &= (uint8_t) ~PCM1864_DSP_CTRL_FILTER_BIT;
-  ESP_RETURN_ON_ERROR(pcm1864_write_reg(PCM1864_REG_DSP_CTRL, dsp_ctrl), PCM1864_TAG, "register 0x71 write failed");
-
   return ESP_OK;
+}
+
+esp_err_t pcm1864_select_stereo_pair(pcm1864_stereo_pair_t pair) {
+  ESP_RETURN_ON_FALSE(s_i2c_dev != NULL, ESP_ERR_INVALID_STATE, PCM1864_TAG, "device not initialized");
+  ESP_RETURN_ON_ERROR(pcm1864_select_page_zero(), PCM1864_TAG, "failed to select page 0");
+
+  switch (pair) {
+    case PCM1864_STEREO_PAIR_VIN12:
+      return pcm1864_set_serial_stereo_inputs(PCM1864_ADC1_INPUT_SEL_L_DEFAULT, PCM1864_ADC1_INPUT_SEL_R_DEFAULT);
+    case PCM1864_STEREO_PAIR_VIN34:
+      return pcm1864_set_serial_stereo_inputs(PCM1864_ADC2_INPUT_SEL_L_DEFAULT, PCM1864_ADC2_INPUT_SEL_R_DEFAULT);
+    default:
+      return ESP_ERR_INVALID_ARG;
+  }
 }
 
 esp_err_t pcm1864_configure_tdm_4ch_24in32_master(void) {

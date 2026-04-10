@@ -43,7 +43,13 @@
 #define AUDIO_CAPTURE_RING_ITEM_SIZE        (AUDIO_CAPTURE_FRAME_BYTES_ALIGNED + 8u)
 #define AUDIO_CAPTURE_RING_STORAGE_SIZE     (AUDIO_CAPTURE_RING_ITEM_SIZE * CONFIG_AUDIO_CAPTURE_RING_FRAMES)
 #define AUDIO_CAPTURE_I2S_CHANNELS          2
+#define AUDIO_CAPTURE_MS_SAMPLES            (CONFIG_AUDIO_CAPTURE_SAMPLE_RATE / 1000)
 #define AUDIO_CAPTURE_I2S_FRAME_BYTES       ((CONFIG_AUDIO_CAPTURE_SAMPLE_RATE / 1000) * AUDIO_CAPTURE_I2S_CHANNELS * (CONFIG_AUDIO_CAPTURE_SLOT_WIDTH_BITS / 8))
+#define AUDIO_CAPTURE_STEREO_USB_SAMPLES    (AUDIO_CAPTURE_MS_SAMPLES * AUDIO_CAPTURE_I2S_CHANNELS)
+
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE && (AUDIO_CAPTURE_USB_CHANNELS != 4)
+#error "Pseudo 4-channel multiplex mode requires a 4-channel USB descriptor"
+#endif
 
 static i2s_chan_handle_t s_i2s_rx_chan = NULL;
 static RingbufHandle_t s_ringbuffer = NULL;
@@ -54,10 +60,19 @@ static volatile bool s_running = false;
 static TaskHandle_t s_capture_task = NULL;
 static audio_capture_stats_t s_stats = {0};
 static int s_i2s_to_usb_shift = -1;
-static int32_t s_dc_estimate[AUDIO_CAPTURE_I2S_CHANNELS] = {0};
+static int32_t s_dc_estimate[2][AUDIO_CAPTURE_I2S_CHANNELS] = {{0}};
+
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+static int16_t s_pair_usb_frames[2][AUDIO_CAPTURE_STEREO_USB_SAMPLES] = {{0}};
+static bool s_pair_valid[2] = {false, false};
+static pcm1864_stereo_pair_t s_active_pair = PCM1864_STEREO_PAIR_VIN12;
+static uint32_t s_pair_frames_captured = 0;
+static uint32_t s_pair_settle_frames_remaining = 0;
+#endif
 
 #if configSUPPORT_STATIC_ALLOCATION
-static StackType_t s_capture_task_stack[AUDIO_CAPTURE_TASK_STACK_BYTES / sizeof(StackType_t)];
+// ESP-IDF FreeRTOS APIs size stacks in bytes, but static buffers are still StackType_t arrays.
+static StackType_t s_capture_task_stack[AUDIO_CAPTURE_TASK_STACK_BYTES];
 static StaticTask_t s_capture_task_tcb;
 #endif
 
@@ -219,6 +234,68 @@ static esp_err_t audio_capture_init_i2s(void) {
   return ESP_OK;
 }
 
+static void audio_capture_store_stereo_frame(
+  const int32_t *src,
+  int16_t *dst,
+  size_t dc_index,
+  uint32_t *raw_peak_left,
+  uint32_t *raw_peak_right,
+  uint16_t *usb_peak_left,
+  uint16_t *usb_peak_right
+) {
+  for (size_t i = 0; i < AUDIO_CAPTURE_MS_SAMPLES; i++) {
+    int32_t raw_left = src[2 * i + 0];
+    int32_t raw_right = src[2 * i + 1];
+    int32_t centered_left = audio_capture_remove_dc(raw_left, &s_dc_estimate[dc_index][0]);
+    int32_t centered_right = audio_capture_remove_dc(raw_right, &s_dc_estimate[dc_index][1]);
+    uint32_t abs_raw_left = audio_capture_abs32(raw_left);
+    uint32_t abs_raw_right = audio_capture_abs32(raw_right);
+
+    int16_t left = audio_capture_convert_i2s_to_usb(centered_left, (uint8_t) s_i2s_to_usb_shift);
+    int16_t right = audio_capture_convert_i2s_to_usb(centered_right, (uint8_t) s_i2s_to_usb_shift);
+    uint16_t abs_usb_left = audio_capture_abs16(left);
+    uint16_t abs_usb_right = audio_capture_abs16(right);
+
+    dst[2 * i + 0] = left;
+    dst[2 * i + 1] = right;
+
+    if (abs_raw_left > *raw_peak_left) {
+      *raw_peak_left = abs_raw_left;
+    }
+    if (abs_raw_right > *raw_peak_right) {
+      *raw_peak_right = abs_raw_right;
+    }
+    if (abs_usb_left > *usb_peak_left) {
+      *usb_peak_left = abs_usb_left;
+    }
+    if (abs_usb_right > *usb_peak_right) {
+      *usb_peak_right = abs_usb_right;
+    }
+  }
+}
+
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+static void audio_capture_build_multiplexed_usb_frame(int16_t *dst) {
+  const int16_t *pair12 = s_pair_valid[0] ? s_pair_usb_frames[0] : NULL;
+  const int16_t *pair34 = s_pair_valid[1] ? s_pair_usb_frames[1] : NULL;
+
+  for (size_t i = 0; i < AUDIO_CAPTURE_MS_SAMPLES; i++) {
+    dst[4 * i + 0] = pair12 ? pair12[2 * i + 0] : 0;
+    dst[4 * i + 1] = pair12 ? pair12[2 * i + 1] : 0;
+    dst[4 * i + 2] = pair34 ? pair34[2 * i + 0] : 0;
+    dst[4 * i + 3] = pair34 ? pair34[2 * i + 1] : 0;
+  }
+}
+
+static esp_err_t audio_capture_switch_pair(pcm1864_stereo_pair_t next_pair) {
+  ESP_RETURN_ON_ERROR(pcm1864_select_stereo_pair(next_pair), AUDIO_CAPTURE_TAG, "pcm1864_select_stereo_pair failed");
+  s_active_pair = next_pair;
+  s_pair_frames_captured = 0;
+  s_pair_settle_frames_remaining = CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_SETTLE_FRAMES;
+  return ESP_OK;
+}
+#endif
+
 static void audio_capture_task(void *param) {
   (void) param;
 
@@ -261,14 +338,13 @@ static void audio_capture_task(void *param) {
     {
       const int32_t *src = (const int32_t *) i2s_frame;
       int16_t *dst = (int16_t *) usb_frame;
-      const size_t sample_count = CONFIG_AUDIO_CAPTURE_SAMPLE_RATE / 1000;
       uint32_t raw_peak_left = 0;
       uint32_t raw_peak_right = 0;
       uint16_t usb_peak_left = 0;
       uint16_t usb_peak_right = 0;
 
       if (s_i2s_to_usb_shift < 0) {
-        s_i2s_to_usb_shift = (int) audio_capture_detect_shift_bits(src, sample_count);
+        s_i2s_to_usb_shift = (int) audio_capture_detect_shift_bits(src, AUDIO_CAPTURE_MS_SAMPLES);
       }
 
       if (!logged_shift_hint) {
@@ -277,47 +353,64 @@ static void audio_capture_task(void *param) {
       }
       if (!logged_dc_hint) {
         ESP_LOGI(AUDIO_CAPTURE_TAG, "USB path DC offset removal enabled (per-channel adaptive centering)");
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+        ESP_LOGI(
+          AUDIO_CAPTURE_TAG,
+          "Pseudo-4ch multiplex enabled: USB ch0/1 <= VIN1/2, ch2/3 <= VIN3/4, hold=%d ms, settle=%d frame(s)",
+          CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_HOLD_FRAMES,
+          CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_SETTLE_FRAMES
+        );
+#endif
         logged_dc_hint = true;
       }
 
-      for (size_t i = 0; i < sample_count; i++) {
-        int32_t raw_left = src[2 * i + 0];
-        int32_t raw_right = src[2 * i + 1];
-        int32_t centered_left = audio_capture_remove_dc(raw_left, &s_dc_estimate[0]);
-        int32_t centered_right = audio_capture_remove_dc(raw_right, &s_dc_estimate[1]);
-        uint32_t abs_raw_left = audio_capture_abs32(raw_left);
-        uint32_t abs_raw_right = audio_capture_abs32(raw_right);
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+      {
+        size_t pair_index = (s_active_pair == PCM1864_STEREO_PAIR_VIN34) ? 1u : 0u;
 
-        int16_t left = audio_capture_convert_i2s_to_usb(centered_left, (uint8_t) s_i2s_to_usb_shift);
-        int16_t right = audio_capture_convert_i2s_to_usb(centered_right, (uint8_t) s_i2s_to_usb_shift);
-        uint16_t abs_usb_left = audio_capture_abs16(left);
-        uint16_t abs_usb_right = audio_capture_abs16(right);
+        if (s_pair_settle_frames_remaining > 0) {
+          s_pair_settle_frames_remaining--;
+        } else {
+          audio_capture_store_stereo_frame(
+            src,
+            s_pair_usb_frames[pair_index],
+            pair_index,
+            &raw_peak_left,
+            &raw_peak_right,
+            &usb_peak_left,
+            &usb_peak_right
+          );
+          s_pair_valid[pair_index] = true;
+          s_pair_frames_captured++;
+        }
 
-#if (AUDIO_CAPTURE_USB_CHANNELS == 4)
-        dst[4 * i + 0] = left;
-        dst[4 * i + 1] = right;
-        dst[4 * i + 2] = left;
-        dst[4 * i + 3] = right;
-#elif (AUDIO_CAPTURE_USB_CHANNELS == 2)
-        dst[2 * i + 0] = left;
-        dst[2 * i + 1] = right;
-#else
-        dst[i] = left;
-#endif
+        audio_capture_build_multiplexed_usb_frame(dst);
 
-        if (abs_raw_left > raw_peak_left) {
-          raw_peak_left = abs_raw_left;
-        }
-        if (abs_raw_right > raw_peak_right) {
-          raw_peak_right = abs_raw_right;
-        }
-        if (abs_usb_left > usb_peak_left) {
-          usb_peak_left = abs_usb_left;
-        }
-        if (abs_usb_right > usb_peak_right) {
-          usb_peak_right = abs_usb_right;
+        if (s_pair_frames_captured >= CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_HOLD_FRAMES) {
+          pcm1864_stereo_pair_t next_pair = (s_active_pair == PCM1864_STEREO_PAIR_VIN12) ? PCM1864_STEREO_PAIR_VIN34 : PCM1864_STEREO_PAIR_VIN12;
+          if (audio_capture_switch_pair(next_pair) != ESP_OK) {
+            ESP_LOGW(AUDIO_CAPTURE_TAG, "failed to switch pseudo-4ch capture pair");
+          }
         }
       }
+#else
+      int16_t pair_frame[AUDIO_CAPTURE_STEREO_USB_SAMPLES];
+      audio_capture_store_stereo_frame(src, pair_frame, 0, &raw_peak_left, &raw_peak_right, &usb_peak_left, &usb_peak_right);
+
+      for (size_t i = 0; i < AUDIO_CAPTURE_MS_SAMPLES; i++) {
+#if (AUDIO_CAPTURE_USB_CHANNELS == 4)
+        dst[4 * i + 0] = pair_frame[2 * i + 0];
+        dst[4 * i + 1] = pair_frame[2 * i + 1];
+        dst[4 * i + 2] = pair_frame[2 * i + 0];
+        dst[4 * i + 3] = pair_frame[2 * i + 1];
+#elif (AUDIO_CAPTURE_USB_CHANNELS == 2)
+        dst[2 * i + 0] = pair_frame[2 * i + 0];
+        dst[2 * i + 1] = pair_frame[2 * i + 1];
+#else
+        dst[i] = pair_frame[2 * i + 0];
+#endif
+      }
+#endif
 
       if (raw_peak_left > s_stats.raw_peak_left) {
         s_stats.raw_peak_left = raw_peak_left;
@@ -364,8 +457,15 @@ esp_err_t audio_capture_start(void) {
 
   memset(&s_stats, 0, sizeof(s_stats));
   s_i2s_to_usb_shift = -1;
-  s_dc_estimate[0] = 0;
-  s_dc_estimate[1] = 0;
+  memset(s_dc_estimate, 0, sizeof(s_dc_estimate));
+#if CONFIG_AUDIO_CAPTURE_PSEUDO_4CH_MULTIPLEX_ENABLE
+  memset(s_pair_usb_frames, 0, sizeof(s_pair_usb_frames));
+  s_pair_valid[0] = false;
+  s_pair_valid[1] = false;
+  s_active_pair = PCM1864_STEREO_PAIR_VIN12;
+  s_pair_frames_captured = 0;
+  s_pair_settle_frames_remaining = 0;
+#endif
 
   s_ringbuffer = xRingbufferCreateStatic(
     sizeof(s_ringbuffer_storage),

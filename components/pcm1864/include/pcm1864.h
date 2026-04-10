@@ -33,12 +33,20 @@
 extern "C" {
 #endif
 
+typedef enum {
+  PCM1864_STEREO_PAIR_VIN12 = 0,
+  PCM1864_STEREO_PAIR_VIN34 = 1,
+} pcm1864_stereo_pair_t;
+
 // Create/control the PCM1864 I2C interface.
 esp_err_t pcm1864_init(void);
 esp_err_t pcm1864_deinit(void);
 
 // Configure PCM1864 for 2-channel standard I2S, 24-bit audio in 32-bit slots, bus slave.
 esp_err_t pcm1864_configure_i2s_2ch_24in32_slave(void);
+
+// Re-route the stereo serial output between the VIN1/VIN2 and VIN3/VIN4 analog pairs.
+esp_err_t pcm1864_select_stereo_pair(pcm1864_stereo_pair_t pair);
 
 // Backward-compatible alias used by older integration code.
 esp_err_t pcm1864_configure_tdm_4ch_24in32_master(void);
